@@ -1,0 +1,13 @@
+.{
+    .name = .brace_expansion,
+    .version = "0.1.0",
+    .minimum_zig_version = "0.17.1",
+    .paths = .{ "build.zig", "build.zig.zon", "src", "LICENSE", "README.md" },
+    .fingerprint = 0xc53f953dd5494176,
+    .dependencies = .{
+        .balanced_match = .{
+            .url = "https://github.com/smithersai/balanced-match-zig/archive/97f1c9e9eb38f2e8de9b475d475a487e28f73ff6.tar.gz",
+            .hash = "balanced_match-0.1.0-zZaKUIglAACd9f4PizPod69dUeb3K4kKmi7BHdQSf5Zf",
+        },
+    },
+}

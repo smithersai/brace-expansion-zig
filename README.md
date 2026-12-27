@@ -1,0 +1,52 @@
+# Brace expansion for Zig
+
+Expand path patterns in order, without running a shell. The library combines comma lists, nested groups, and numeric and letter ranges. Its only runtime dependency is the Zig [literal delimiter matcher](https://github.com/smithersai/balanced-match-zig).
+
+## First run
+
+Use Zig 0.17.1. Run `zig build test` from the checkout with network access for the pinned dependency. The five tests check ordering, escape handling, resource limits and allocation failures. For example, `src/{x,y}.{ts,zig}` produces `src/x.ts`, `src/x.zig`, `src/y.ts`, `src/y.zig`, in that order.
+
+If the first build cannot download the dependency, check access to GitHub and run `zig build --fetch` before repeating the test. A hash mismatch requires verifying the archive and pinned revision before proceeding.
+
+## Import the library
+
+For a sibling checkout named `brace-expansion-zig`, add this dependency to your project's `build.zig.zon`.
+
+```zig
+.dependencies = .{
+    .brace_expansion = .{ .path = "../brace-expansion-zig" },
+},
+```
+
+Use the target and optimization mode from the consuming application in `build.zig`.
+
+```zig
+const dep = b.dependency("brace_expansion", .{ .target = target, .optimize = optimize });
+exe.root_module.addImport("brace_expansion", dep.module("brace_expansion"));
+```
+
+```zig
+const std = @import("std");
+const braces = @import("brace_expansion");
+
+test "expand in source order" {
+    var result = try braces.expand(std.testing.allocator, "src/{x,y}.{ts,zig}", .{});
+    defer result.deinit();
+    try std.testing.expectEqual(4, result.items.len);
+    try std.testing.expectEqualStrings("src/y.ts", result.items[2]);
+}
+```
+
+Results own their strings. Call `deinit` once on success, including when the result is empty. On failure all temporary storage is released.
+
+## Compatibility and bounds
+
+The reference is [brace-expansion 5.0.13](https://github.com/juliangruber/brace-expansion/tree/420ede4ada8375a94c8afa31d62fc038da44b9a1). Escaped braces, commas, periods and backslashes retain their literal meaning. Nested alternatives preserve ordering and duplicate results. Decimal ranges support signed integers through the JavaScript safe integer range. Letter endpoints must be ASCII letters. A zero step means one.
+
+The API has explicit resource limits. Each intermediate and final list holds at most 100,000 results and 4,000,000 bytes by default. Limiting a list before combining it with another may yield fewer final results than the limit. The size bound counts bytes, so Unicode patterns can reach it earlier than JavaScript's UTF-16 limit. A nested group beyond depth 64 returns `error.DepthLimit` by default. Exceeding the default work budget of 20,000,000 returns `error.WorkLimit`. These errors let a caller distinguish an interrupted expansion from a literal path. Adjust the fields of `Limits` for smaller workloads. Memory allocation failure returns `error.OutOfMemory`.
+
+## Verify and upgrade
+
+Run `./test/check.sh` on Linux with Zig 0.17.1, Node 24 and npm. It checks formatting and unit tests, installs the locked TypeScript reference, and compares 1,374 patterns. Generated test vectors and npm dependencies stay outside the shipped module. Clean up by removing `test/node_modules`, `test/vectors.jsonl` and the checkout's Zig cache.
+
+For this initial version, pin the checkout in your project. An upgrade should repeat the consumer test and compare expansion results for your own patterns. Revert the pin to roll back. The library persists no data.

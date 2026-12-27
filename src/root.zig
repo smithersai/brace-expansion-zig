@@ -1,0 +1,305 @@
+//! Bounded expansion of brace alternatives and ranges for path patterns.
+const std = @import("std");
+const matcher = @import("balanced_match");
+const Sequence = @import("sequence.zig").Sequence;
+const Allocator = std.mem.Allocator;
+const Text = []const u8;
+
+pub const Limits = struct {
+    max_results: usize = 100_000,
+    max_bytes: usize = 4_000_000,
+    max_depth: u8 = 64,
+    max_work: usize = 20_000_000,
+};
+
+pub const Error = error{ OutOfMemory, WorkLimit, DepthLimit };
+
+/// The caller owns the result and must call deinit once, even for an empty list.
+pub const Expansion = struct {
+    allocator: Allocator,
+    items: []const Text,
+
+    pub fn deinit(self: *Expansion) void {
+        for (self.items) |s| self.allocator.free(s);
+        self.allocator.free(self.items);
+        self.* = undefined;
+    }
+};
+
+/// Return expansions in shell order. Count and byte limits apply to each stage.
+/// Depth and work exhaustion fail explicitly, without returning partial data.
+pub fn expand(allocator: Allocator, pattern: Text, limits: Limits) Error!Expansion {
+    var ctx: Context = .{ .a = allocator, .limits = limits, .work = limits.max_work };
+    if (pattern.len == 0 or limits.max_results == 0) return .{ .allocator = allocator, .items = &.{} };
+    try ctx.spend(pattern.len);
+    // Mask only the syntax. Original bytes remain available for literal output.
+    const mask = try allocator.dupe(u8, pattern);
+    defer allocator.free(mask);
+    if (std.mem.startsWith(u8, pattern, "{}")) @memset(mask[0..2], 0);
+    var i: usize = 0;
+    while (i + 1 < mask.len) : (i += 1) {
+        if (mask[i] == '\\' and escapable(mask[i + 1])) {
+            @memset(mask[i..][0..2], 0);
+            i += 1;
+        }
+    }
+    var results = try ctx.group(pattern, mask, 0);
+    defer results.deinit();
+    // Preserve quoting through all nested re-expansions. An escaped period
+    // cannot become an operator when two nested choices are joined.
+    for (results.values.items) |*item| {
+        if (std.mem.findScalar(u8, item.*, '\\') != null) {
+            const decoded = try literal(allocator, item.*);
+            allocator.free(item.*);
+            item.* = decoded;
+        }
+    }
+    return .{ .allocator = allocator, .items = try results.values.toOwnedSlice(allocator) };
+}
+
+fn commaSetFollows(text: Text) bool {
+    var close = false;
+    var i = text.len;
+    while (i > 0) {
+        i -= 1;
+        switch (text[i]) {
+            '}' => close = true,
+            0xe2 => if (std.mem.startsWith(u8, text[i..], "\u{2028}") or
+                std.mem.startsWith(u8, text[i..], "\u{2029}"))
+            {
+                close = false;
+            },
+            '\n', '\r' => close = false,
+            ',' => if (close and text[i + 1] != ',') return true,
+            else => {},
+        }
+    }
+    return false;
+}
+
+fn escapable(c: u8) bool {
+    return switch (c) {
+        '\\', '{', '}', '.', ',' => true,
+        else => false,
+    };
+}
+
+fn literal(a: Allocator, text: Text) ![]u8 {
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(a);
+    try bytes.ensureTotalCapacity(a, text.len);
+    var i: usize = 0;
+    while (i < text.len) : (i += 1) {
+        if (text[i] == '\\' and i + 1 < text.len and escapable(text[i + 1])) i += 1;
+        bytes.appendAssumeCapacity(text[i]);
+    }
+    return bytes.toOwnedSlice(a);
+}
+
+const List = struct {
+    ctx: *Context,
+    values: std.ArrayList(Text) = .empty,
+    bytes: usize = 0,
+
+    fn deinit(self: *List) void {
+        for (self.values.items) |s| self.ctx.a.free(s);
+        self.values.deinit(self.ctx.a);
+    }
+
+    fn full(self: List) bool {
+        return self.values.items.len >= self.ctx.limits.max_results;
+    }
+
+    // Take ownership on success, rejection and error alike.
+    fn push(self: *List, value: Text) Error!bool {
+        errdefer self.ctx.a.free(value);
+        if (self.full() or value.len > self.ctx.limits.max_bytes - self.bytes) {
+            self.ctx.a.free(value);
+            return false;
+        }
+        try self.ctx.spend(value.len + 1);
+        try self.values.append(self.ctx.a, value);
+        self.bytes += value.len;
+        return true;
+    }
+
+    fn sequence(self: *List, range: Sequence) Error!bool {
+        var it = range;
+        while (!self.full()) {
+            const word = try it.next(self.ctx.a) orelse return true;
+            if (!try self.push(word)) return false;
+        }
+        return false;
+    }
+
+    fn combine(self: *List, raw: Text, choices: []const Text, drop_empty: bool) Error!void {
+        const ctx = self.ctx;
+        const middle = raw;
+        var out: List = .{ .ctx = ctx };
+        errdefer out.deinit();
+        outer: for (self.values.items) |prefix| {
+            for (choices) |suffix| {
+                try ctx.spend(1);
+                if (drop_empty and prefix.len + middle.len + suffix.len == 0) continue;
+                if (out.full() or !try out.push(try std.mem.concat(ctx.a, u8, &.{ prefix, middle, suffix }))) break :outer;
+            }
+        }
+        self.deinit();
+        self.* = out;
+    }
+};
+
+const Context = struct {
+    a: Allocator,
+    limits: Limits,
+    work: usize,
+
+    fn spend(self: *Context, cost: usize) Error!void {
+        if (cost > self.work) return error.WorkLimit;
+        self.work -= cost;
+    }
+
+    fn group(self: *Context, text: Text, mask: []u8, depth: u8) Error!List {
+        try self.spend(1);
+        var acc: List = .{ .ctx = self };
+        errdefer acc.deinit();
+        _ = try acc.push("");
+        var offset: usize = 0;
+        var rewrites: usize = 0;
+        var drop = false;
+        var first = true;
+        while (offset < text.len and acc.values.items.len != 0) {
+            const remaining = mask[offset..];
+            try self.spend(remaining.len);
+            const span = matcher.range(self.a, "{", "}", remaining) catch |err| switch (err) {
+                error.EmptyDelimiter => unreachable,
+                error.OutOfMemory => return error.OutOfMemory,
+            };
+            if (span == null) break;
+            const start = offset + span.?.start;
+            const end = offset + span.?.end;
+            if (start > offset and text[start - 1] == '$') {
+                try acc.combine(text[offset .. end + 1], &.{""}, drop and end + 1 == text.len);
+                first = false;
+                offset = end + 1;
+                continue;
+            }
+            const body = mask[start + 1 .. end];
+            const seq = Sequence.parse(body);
+            if (seq == null and std.mem.findScalar(u8, body, ',') == null) {
+                // A comma before another close lets Bash reinterpret {a},b}.
+                // Mask this close for the next scan without changing literal bytes.
+                const rest = mask[end + 1 ..];
+                if (rewrites >= 1000 or !commaSetFollows(rest)) break;
+                rewrites += 1;
+                mask[end] = 0;
+                continue;
+            }
+            if (first) drop = depth == 0 and seq == null;
+            first = false;
+            var choices: List = .{ .ctx = self };
+            defer choices.deinit();
+            if (seq) |range| {
+                _ = try choices.sequence(range);
+            } else {
+                if (depth >= self.limits.max_depth) return error.DepthLimit;
+                const skip_empty = drop and end + 1 == text.len and start == offset and acc.bytes == 0;
+                try self.members(&choices, text[start + 1 .. end], body, depth + 1, skip_empty);
+            }
+            try acc.combine(text[offset..start], choices.values.items, drop and end + 1 == text.len);
+            offset = end + 1;
+        }
+        if (offset < text.len) try acc.combine(text[offset..], &.{""}, drop);
+        return acc;
+    }
+
+    fn members(self: *Context, out: *List, text: Text, mask: []u8, depth: u8, skip_empty: bool) Error!void {
+        var nesting: usize = 0;
+        var start: usize = 0;
+        for (0..mask.len + 1) |i| {
+            if (i != mask.len) switch (mask[i]) {
+                '{' => {
+                    nesting += 1;
+                    continue;
+                },
+                '}' => {
+                    nesting -|= 1;
+                    continue;
+                },
+                ',' => if (nesting != 0) continue,
+                else => continue,
+            };
+            // A comma only inside a nested group keeps the outer braces.
+            const wrap = i == mask.len and start == 0;
+            var part = try self.group(text[start..i], mask[start..i], depth);
+            defer part.deinit();
+            for (part.values.items) |s| {
+                if (wrap and part.values.items.len > 1) {
+                    // {{1,2}..3} produces two new sequence expressions.
+                    if (Sequence.parse(s)) |seq| {
+                        if (!try out.sequence(seq)) return;
+                        continue;
+                    }
+                }
+                if (!wrap and skip_empty and s.len == 0) continue;
+                const value = if (wrap) try std.mem.concat(self.a, u8, &.{ "{", s, "}" }) else try self.a.dupe(u8, s);
+                if (!try out.push(value) or out.full()) return;
+            }
+            start = i + 1;
+        }
+    }
+};
+
+const t = std.testing;
+
+fn check(pattern: Text, expected: []const Text, limits: Limits) !void {
+    var result = try expand(t.allocator, pattern, limits);
+    defer result.deinit();
+    try t.expectEqualDeep(expected, result.items);
+}
+
+test "nested alternatives combine left to right without sorting" {
+    try check("src/{foo,{x,y}}.{ts,zig}", &.{ "src/foo.ts", "src/foo.zig", "src/x.ts", "src/x.zig", "src/y.ts", "src/y.zig" }, .{});
+    try check("src/{{a,b}..c}.zig", &.{ "src/a.zig", "src/b.zig", "src/c.zig", "src/b.zig", "src/c.zig" }, .{});
+    try check("{{1,2}..3}", &.{"{1..3}"}, .{ .max_results = 1 });
+    try check("{{1,2}\\..3}", &.{ "{1..3}", "{2..3}" }, .{});
+    try check("{{,a}}", &.{ "{}", "{a}" }, .{});
+    try check("{{a,b}}", &.{ "{a}", "{b}" }, .{});
+    try check("{,a,,b,}", &.{ "a", "b" }, .{});
+    try check("", &.{}, .{});
+    try check("x{,}y", &.{ "xy", "xy" }, .{});
+}
+
+test "signed padding, descending steps and letters" {
+    try check("{-02..2}", &.{ "-02", "-01", "000", "001", "002" }, .{});
+    try check("{5..1..-2}", &.{ "5", "3", "1" }, .{});
+    try check("{c..a..0}", &.{ "c", "b", "a" }, .{});
+    try check("{2..10..4}", &.{ "2", "6", "10" }, .{});
+}
+
+test "literal escapes, unmatched delimiters and shell variables" {
+    try check("a\\{b,c\\}", &.{"a{b,c}"}, .{});
+    try check("{x\\,y,z}", &.{ "x,y", "z" }, .{});
+    try check("a{{x,y}", &.{ "a{x", "a{y" }, .{});
+    try check("$" ++ "{x,y}{a,b}", &.{ "$" ++ "{x,y}a", "$" ++ "{x,y}b" }, .{});
+    try check("{abc}{1,2}", &.{ "{abc}1", "{abc}2" }, .{});
+    try check("{a},b}", &.{ "a}", "b" }, .{});
+}
+
+test "output limits retain a prefix and resource exhaustion is explicit" {
+    try check("{a,,b,c}", &.{ "a", "b" }, .{ .max_results = 2 });
+    try check("{a,bc,d}", &.{"a"}, .{ .max_bytes = 2 });
+    try check("{1..1000000}", &.{ "1", "2", "3" }, .{ .max_results = 3 });
+    try t.expectError(error.WorkLimit, expand(t.allocator, "{a,b}", .{ .max_work = 2 }));
+    try t.expectError(error.DepthLimit, expand(t.allocator, "{{a,b}}", .{ .max_depth = 1 }));
+}
+
+fn allocationCase(a: Allocator) !void {
+    var result = try expand(a, "ab{c,{1..2}}d", .{});
+    defer result.deinit();
+    try t.expectEqual(3, result.items.len);
+}
+
+test "all intermediate buffers are released on failure" {
+    try t.checkAllAllocationFailures(t.allocator, allocationCase, .{});
+}
