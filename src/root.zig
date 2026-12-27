@@ -8,6 +8,7 @@ const Text = []const u8;
 pub const Limits = struct {
     max_results: usize = 100_000,
     max_bytes: usize = 4_000_000,
+    /// Maximum nesting of lists and ranges. A top-level group counts as one.
     max_depth: u8 = 64,
     max_work: usize = 20_000_000,
 };
@@ -195,6 +196,7 @@ const Context = struct {
                 mask[end] = 0;
                 continue;
             }
+            if (depth >= self.limits.max_depth) return error.DepthLimit;
             if (first) drop = depth == 0 and seq == null;
             first = false;
             var choices: List = .{ .ctx = self };
@@ -202,7 +204,6 @@ const Context = struct {
             if (seq) |range| {
                 _ = try choices.sequence(range);
             } else {
-                if (depth >= self.limits.max_depth) return error.DepthLimit;
                 const skip_empty = drop and end + 1 == text.len and start == offset and acc.bytes == 0;
                 try self.members(&choices, text[start + 1 .. end], body, depth + 1, skip_empty);
             }
@@ -286,12 +287,38 @@ test "literal escapes, unmatched delimiters and shell variables" {
     try check("{a},b}", &.{ "a}", "b" }, .{});
 }
 
-test "output limits retain a prefix and resource exhaustion is explicit" {
+test "output limits apply at each stage and work exhaustion is explicit" {
     try check("{a,,b,c}", &.{ "a", "b" }, .{ .max_results = 2 });
     try check("{a,bc,d}", &.{"a"}, .{ .max_bytes = 2 });
     try check("{1..1000000}", &.{ "1", "2", "3" }, .{ .max_results = 3 });
+    try check("{,a}{,,b}", &.{"b"}, .{ .max_results = 1 });
+    try check("{,a}{,,b}", &.{ "a", "a" }, .{ .max_results = 2 });
+    try check("{,a}{,,b}", &.{ "b", "a", "a" }, .{ .max_results = 3 });
     try t.expectError(error.WorkLimit, expand(t.allocator, "{a,b}", .{ .max_work = 2 }));
+}
+
+fn checkDepth(comptime group: Text, expected: []const Text) !void {
+    try t.expectError(error.DepthLimit, expand(t.allocator, group, .{ .max_depth = 0 }));
+    try check(group, expected, .{ .max_depth = 1 });
+    try t.expectError(error.DepthLimit, expand(t.allocator, "{x," ++ group ++ "}", .{ .max_depth = 1 }));
+
+    // Each surrounding list adds one level and an empty choice.
+    const deepest = comptime blk: {
+        var nested: Text = group;
+        for (0..63) |_| nested = "{," ++ nested ++ "}";
+        break :blk nested;
+    };
+    try check(deepest, expected, .{});
+    try t.expectError(error.DepthLimit, expand(t.allocator, "{," ++ deepest ++ "}", .{}));
+}
+
+test "lists and ranges count equally toward nesting depth" {
+    try checkDepth("{a,b}", &.{ "a", "b" });
+    try checkDepth("{1..2}", &.{ "1", "2" });
+    try checkDepth("{a..b}", &.{ "a", "b" });
     try t.expectError(error.DepthLimit, expand(t.allocator, "{{a,b}}", .{ .max_depth = 1 }));
+    try check("{literal}", &.{"{literal}"}, .{ .max_depth = 0 });
+    try check("{1..2}{a..b}", &.{ "1a", "1b", "2a", "2b" }, .{ .max_depth = 1 });
 }
 
 fn allocationCase(a: Allocator) !void {
