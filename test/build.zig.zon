@@ -1,0 +1,10 @@
+.{
+    .name = .brace_expansion_consumer,
+    .version = "0.1.0",
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .brace_expansion = .{ .path = ".." },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "consumer.zig" },
+    .fingerprint = 0xf98bb5eb01d6cb5e,
+}

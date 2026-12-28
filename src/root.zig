@@ -7,8 +7,9 @@ const Text = []const u8;
 
 pub const Limits = struct {
     max_results: usize = 100_000,
+    /// Per-list byte budget before decoding escapes.
     max_bytes: usize = 4_000_000,
-    /// Maximum nesting of lists and ranges. A top-level group counts as one.
+    /// Maximum nesting of visited lists and ranges. A top-level group counts as one.
     max_depth: u8 = 64,
     max_work: usize = 20_000_000,
 };
@@ -290,6 +291,9 @@ test "literal escapes, unmatched delimiters and shell variables" {
 test "output limits apply at each stage and work exhaustion is explicit" {
     try check("{a,,b,c}", &.{ "a", "b" }, .{ .max_results = 2 });
     try check("{a,bc,d}", &.{"a"}, .{ .max_bytes = 2 });
+    try check("{a,bcd,d}", &.{ "a", "d" }, .{ .max_bytes = 2 });
+    try check("\\,", &.{}, .{ .max_bytes = 1 });
+    try check("\\,", &.{","}, .{ .max_bytes = 2 });
     try check("{1..1000000}", &.{ "1", "2", "3" }, .{ .max_results = 3 });
     try check("{,a}{,,b}", &.{"b"}, .{ .max_results = 1 });
     try check("{,a}{,,b}", &.{ "a", "a" }, .{ .max_results = 2 });
@@ -317,16 +321,29 @@ test "lists and ranges count equally toward nesting depth" {
     try checkDepth("{1..2}", &.{ "1", "2" });
     try checkDepth("{a..b}", &.{ "a", "b" });
     try t.expectError(error.DepthLimit, expand(t.allocator, "{{a,b}}", .{ .max_depth = 1 }));
+    try check("{x,{1..2}}", &.{"x"}, .{ .max_depth = 1, .max_results = 1 });
     try check("{literal}", &.{"{literal}"}, .{ .max_depth = 0 });
     try check("{1..2}{a..b}", &.{ "1a", "1b", "2a", "2b" }, .{ .max_depth = 1 });
 }
 
 fn allocationCase(a: Allocator) !void {
-    var result = try expand(a, "ab{c,{1..2}}d", .{});
+    var result = try expand(a, "ab{c,{1..2}}\\,d", .{});
     defer result.deinit();
     try t.expectEqual(3, result.items.len);
+    try t.expectEqualStrings("ab2,d", result.items[2]);
+}
+
+fn workLimitCase(a: Allocator) !void {
+    // Exhaust the budget while adding the last result, with earlier results still owned.
+    var result = expand(a, "{1..3}", .{ .max_work = 28 }) catch |err| switch (err) {
+        error.WorkLimit => return,
+        else => return err,
+    };
+    defer result.deinit();
+    return error.TestExpectedError;
 }
 
 test "all intermediate buffers are released on failure" {
     try t.checkAllAllocationFailures(t.allocator, allocationCase, .{});
+    try t.checkAllAllocationFailures(t.allocator, workLimitCase, .{});
 }
