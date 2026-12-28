@@ -304,6 +304,12 @@ test "literal escapes, unmatched delimiters and shell variables" {
     try check("{a},b}", &.{ "a}", "b" }, .{});
 }
 
+test "unmatched closing braces cannot complete a list across Unicode line breaks" {
+    try check("{a},x\u{2028}}", &.{"{a},x\u{2028}}"}, .{});
+    try check("{a},x\u{2029}}", &.{"{a},x\u{2029}}"}, .{});
+    try check("{a},x\u{202f}}", &.{ "a}", "x\u{202f}" }, .{});
+}
+
 test "shell variable runs respect escapes, matcher fallback and output limits" {
     const x = "$" ++ "{x}";
     const pair = x ++ "$" ++ "{a,b}";
