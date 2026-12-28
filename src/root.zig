@@ -373,17 +373,32 @@ fn allocationCase(a: Allocator) !void {
     try t.expectEqualStrings("ab2,d", result.items[2]);
 }
 
-fn workLimitCase(a: Allocator) !void {
-    // Exhaust the budget while adding the last result, with earlier results still owned.
-    var result = expand(a, "{1..3}", .{ .max_work = 28 }) catch |err| switch (err) {
-        error.WorkLimit => return,
+fn workLimitCase(a: Allocator, budget: usize) !void {
+    // Exhaust the budget while adding the last result, then allow exactly
+    // enough work to return all three. Both paths must unwind on OOM.
+    var result = expand(a, "{1..3}", .{ .max_work = budget }) catch |err| switch (err) {
+        error.WorkLimit => return t.expectEqual(28, budget),
         else => return err,
     };
     defer result.deinit();
-    return error.TestExpectedError;
+    try t.expectEqual(29, budget);
+    try t.expectEqualDeep(@as([]const Text, &.{ "1", "2", "3" }), result.items);
 }
 
 test "all intermediate buffers are released on failure" {
     try t.checkAllAllocationFailures(t.allocator, allocationCase, .{});
-    try t.checkAllAllocationFailures(t.allocator, workLimitCase, .{});
+    try t.checkAllAllocationFailures(t.allocator, workLimitCase, .{28});
+    try t.checkAllAllocationFailures(t.allocator, workLimitCase, .{29});
+}
+
+test "only exact JavaScript integers become numeric sequences" {
+    try check("{9007199254740990..9007199254740991}", &.{ "9007199254740990", "9007199254740991" }, .{});
+    try check("{-9007199254740991..0..9007199254740991}", &.{ "-9007199254740991", "0" }, .{});
+    for ([_]Text{ "{0..9007199254740992}", "{-9223372036854775808..0}", "{1..2..9007199254740992}" }) |pattern| {
+        try check(pattern, &.{pattern}, .{ .max_results = 2 });
+    }
+}
+
+test {
+    _ = @import("tests.zig");
 }
