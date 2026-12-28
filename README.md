@@ -55,6 +55,8 @@ Exceeding the default depth of 64 returns `error.DepthLimit`. Exceeding the defa
 
 The unit tests derive expected results by index for 6,370 nested products across signed ranges, escaped commas, duplicates and truncation boundaries. Run `zig build test --fuzz=100K -Doptimize=ReleaseSafe` to exercise a wider range of signed endpoints and strides against the same model.
 
+With Lean 4.35.0 on the path, `zig build test-model` checks [the signed range model](test/Sequence.lean) and compares 891 expansions, capped at five results each, against Zig. The proofs cover the loop guard, strict progress and the final increment's fit in a signed 64-bit integer. They assume parsed decimal values in the supported domain. The comparison checks parsing and formatting for unpadded inputs as well.
+
 Run `./test/check.sh` on Linux with Zig 0.17.1, Node 24 and npm. It checks formatting and unit tests, runs the example above as a separate package, installs the locked TypeScript reference, and compares 1,374 patterns. To run just the consumer test from the checkout, use `(cd test && zig build test --summary all)`. Generated test vectors and npm dependencies stay outside the shipped module. Clean up by removing `test/node_modules`, `test/vectors.jsonl`, `.zig-cache` and `test/.zig-cache`.
 
 For this initial version, pin the checkout in your project. An upgrade should repeat the consumer test and compare expansion results for your own patterns. Earlier checkouts allowed a range one level beyond `max_depth`. Check for `error.DepthLimit` when upgrading patterns at that boundary. Revert the pin to roll back. The library persists no data.
