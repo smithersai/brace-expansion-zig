@@ -147,16 +147,22 @@ const List = struct {
         return false;
     }
 
-    fn combine(self: *List, raw: Text, choices: []const Text, drop_empty: bool) Error!void {
+    fn combine(self: *List, middle: Text, choices: []const Text, drop_empty: bool) Error!void {
         const ctx = self.ctx;
-        const middle = raw;
         var out: List = .{ .ctx = ctx };
         errdefer out.deinit();
         outer: for (self.values.items) |prefix| {
             for (choices) |suffix| {
                 try ctx.spend(1);
-                if (drop_empty and prefix.len + middle.len + suffix.len == 0) continue;
-                if (out.full() or !try out.push(try std.mem.concat(ctx.a, u8, &.{ prefix, middle, suffix }))) break :outer;
+                if (drop_empty and prefix.len == 0 and middle.len == 0 and suffix.len == 0) continue;
+                if (out.full()) break :outer;
+                const parts = [_]Text{ prefix, middle, suffix };
+                var remaining = ctx.limits.max_bytes - out.bytes;
+                for (parts) |part| {
+                    if (part.len > remaining) break :outer;
+                    remaining -= part.len;
+                }
+                if (!try out.push(try std.mem.concat(ctx.a, u8, &parts))) break :outer;
             }
         }
         self.deinit();
@@ -339,6 +345,21 @@ test "output limits apply at each stage and work exhaustion is explicit" {
     try check("{,a}{,,b}", &.{ "a", "a" }, .{ .max_results = 2 });
     try check("{,a}{,,b}", &.{ "b", "a", "a" }, .{ .max_results = 3 });
     try t.expectError(error.WorkLimit, expand(t.allocator, "{a,b}", .{ .max_work = 2 }));
+}
+
+test "a rejected literal fits without allocating a second copy" {
+    const pattern: [4096]u8 = @splat('x');
+    var storage: [6144]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&storage);
+    var result = try expand(fixed.allocator(), &pattern, .{ .max_bytes = 1 });
+    defer result.deinit();
+    try t.expectEqual(0, result.items.len);
+}
+
+test "products stop at the first combination over the byte budget" {
+    try check("{a,b}-{x,yy,z}", &.{ "a-x", "a-yy" }, .{ .max_bytes = 7 });
+    try check("{a,b}-{x,yy,z}", &.{"a-x"}, .{ .max_bytes = 6 });
+    try t.expectError(error.WorkLimit, expand(t.allocator, "xx", .{ .max_bytes = 1, .max_work = 6 }));
 }
 
 fn checkDepth(comptime group: Text, expected: []const Text) !void {
