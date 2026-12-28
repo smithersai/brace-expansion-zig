@@ -49,7 +49,7 @@ Each intermediate and final list holds at most 100,000 results and 4,000,000 byt
 
 `max_depth` counts only lists and ranges visited during expansion, starting at one for a top-level group. Expanding all of `{x,{1..2}}` requires depth two, while `{x,y}{1..2}` requires only one. With `max_results` and `max_depth` both set to 1, `{x,{1..2}}` returns `["x"]` before visiting the range.
 
-Exceeding the default depth of 64 returns `error.DepthLimit`. Exceeding the default work budget of 20,000,000 returns `error.WorkLimit`. These errors let a caller distinguish an interrupted expansion from a literal path. Adjust the fields of `Limits` for smaller workloads. Memory allocation failure returns `error.OutOfMemory`.
+Exceeding the default depth of 64 returns `error.DepthLimit`. Exceeding the default work budget of 20,000,000 returns `error.WorkLimit`. Adjacent shell variables such as `${x}${y}` stay literal. The library copies a run of these simple variables once per prefix, so long runs use less work than in earlier versions. Adjust the fields of `Limits` for smaller workloads. Memory allocation failure returns `error.OutOfMemory`.
 
 ## Verify and upgrade
 

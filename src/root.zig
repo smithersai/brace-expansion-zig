@@ -59,6 +59,19 @@ pub fn expand(allocator: Allocator, pattern: Text, limits: Limits) Error!Expansi
     return .{ .allocator = allocator, .items = try results.values.toOwnedSlice(allocator) };
 }
 
+// Extend a matched variable through adjacent flat variables. Leave nested
+// or unmatched braces to the balanced matcher and its fallback rules.
+fn variableRunEnd(mask: Text, after: usize) usize {
+    var stop = after;
+    while (std.mem.startsWith(u8, mask[stop..], "$" ++ "{")) {
+        var i = stop + 2;
+        while (i < mask.len and mask[i] != '{' and mask[i] != '}') : (i += 1) {}
+        if (i == mask.len or mask[i] == '{') break;
+        stop = i + 1;
+    }
+    return stop;
+}
+
 fn commaSetFollows(text: Text) bool {
     var close = false;
     var i = text.len;
@@ -181,9 +194,12 @@ const Context = struct {
             const start = offset + span.?.start;
             const end = offset + span.?.end;
             if (start > offset and text[start - 1] == '$') {
-                try acc.combine(text[offset .. end + 1], &.{""}, drop and end + 1 == text.len);
+                // Appending the same literal to every prefix can only shorten
+                // the list under the byte limit, so combine the whole run once.
+                const stop = variableRunEnd(mask, end + 1);
+                try acc.combine(text[offset..stop], &.{""}, drop and stop == text.len);
                 first = false;
-                offset = end + 1;
+                offset = stop;
                 continue;
             }
             const body = mask[start + 1 .. end];
@@ -286,6 +302,24 @@ test "literal escapes, unmatched delimiters and shell variables" {
     try check("$" ++ "{x,y}{a,b}", &.{ "$" ++ "{x,y}a", "$" ++ "{x,y}b" }, .{});
     try check("{abc}{1,2}", &.{ "{abc}1", "{abc}2" }, .{});
     try check("{a},b}", &.{ "a}", "b" }, .{});
+}
+
+test "shell variable runs respect escapes, matcher fallback and output limits" {
+    const x = "$" ++ "{x}";
+    const pair = x ++ "$" ++ "{a,b}";
+    try check("p" ++ pair ++ "{1..2}", &.{ "p" ++ pair ++ "1", "p" ++ pair ++ "2" }, .{});
+    try check(x ++ "$" ++ "{a\\}{x,y}}", &.{x ++ "$" ++ "{a}{x,y}}"}, .{ .max_depth = 0 });
+    const open = x ++ "$" ++ "{oops";
+    try check(open ++ "{a,b}", &.{ open ++ "a", open ++ "b" }, .{});
+    try check("{a,b}" ++ x ++ x, &.{"a" ++ x ++ x}, .{ .max_bytes = 17 });
+    try check(x ++ x, &.{}, .{ .max_bytes = 7 });
+}
+
+test "adjacent shell variables fit the default work budget" {
+    const variable = "$" ++ "{x}";
+    var pattern: [2235 * variable.len]u8 = undefined;
+    for (0..2235) |i| @memcpy(pattern[i * variable.len ..][0..variable.len], variable);
+    try check(&pattern, &.{&pattern}, .{});
 }
 
 test "output limits apply at each stage and work exhaustion is explicit" {
