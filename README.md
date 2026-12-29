@@ -39,6 +39,19 @@ test "expand in source order" {
 
 Results own their strings. Call `deinit` once on success, including when the result is empty. On failure all temporary storage is released.
 
+## Require the entire list
+
+A partial file list can change a build. Use `expandStrict` when every choice
+matters. For example, `{src,lib}/A{1..2}.sol` produces four paths. With
+`max_results = 3`, `expand` returns three paths and `expandStrict` returns
+`error.ExpansionLimit`. [The consumer test](test/consumer.zig) exercises both.
+
+Strict mode applies the count and byte limits to every list, including
+intermediate products. It accepts exact fits. A nonempty pattern with a
+zero result budget fails immediately. An empty pattern returns an empty
+list. Depth and work limits keep their existing errors. Both APIs use
+the same syntax and ownership rules.
+
 ## Compatibility and bounds
 
 The reference is [brace-expansion 5.0.13](https://github.com/juliangruber/brace-expansion/tree/420ede4ada8375a94c8afa31d62fc038da44b9a1). Escaped braces, commas, periods and backslashes retain their literal meaning. Nested alternatives preserve ordering and duplicate results. Decimal ranges support signed integers through the JavaScript safe integer range. Letter endpoints must be ASCII letters. A zero step means one.

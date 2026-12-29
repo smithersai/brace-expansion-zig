@@ -23,9 +23,13 @@ pub const Sequence = struct {
         return .{ .current = x, .last = y, .delta = if (x <= y) stride else -stride, .width = if (pad) @max(start.len, end.len) else 0, .alpha = alpha };
     }
 
+    pub fn hasNext(self: Sequence) bool {
+        return if (self.delta > 0) self.current <= self.last else self.current >= self.last;
+    }
+
     pub fn next(self: *Sequence, allocator: std.mem.Allocator) !?[]u8 {
         const n = self.current;
-        if (if (self.delta > 0) n > self.last else n < self.last) return null;
+        if (!self.hasNext()) return null;
         self.current += self.delta;
         if (self.alpha) {
             if (n == '\\') return try allocator.alloc(u8, 0);

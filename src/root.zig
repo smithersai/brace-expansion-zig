@@ -31,8 +31,26 @@ pub const Expansion = struct {
 /// Return expansions in shell order. Count and byte limits apply to each stage.
 /// Depth and work exhaustion fail explicitly, without returning partial data.
 pub fn expand(allocator: Allocator, pattern: Text, limits: Limits) Error!Expansion {
-    var ctx: Context = .{ .a = allocator, .limits = limits, .work = limits.max_work };
-    if (pattern.len == 0 or limits.max_results == 0) return .{ .allocator = allocator, .items = &.{} };
+    return run(allocator, pattern, limits, false) catch |err| switch (err) {
+        error.ExpansionLimit => unreachable, // Only strict mode rejects truncated lists.
+        else => |other| return other,
+    };
+}
+
+pub const StrictError = Error || error{ExpansionLimit};
+
+/// Fail if an intermediate or final list would lose an entry to either
+/// output limit. Use this when omitting a path changes the build.
+pub fn expandStrict(allocator: Allocator, pattern: Text, limits: Limits) StrictError!Expansion {
+    return run(allocator, pattern, limits, true);
+}
+
+fn run(allocator: Allocator, pattern: Text, limits: Limits, strict: bool) StrictError!Expansion {
+    var ctx: Context = .{ .a = allocator, .limits = limits, .work = limits.max_work, .strict = strict };
+    if (pattern.len == 0 or limits.max_results == 0) {
+        if (strict and pattern.len != 0) return error.ExpansionLimit;
+        return .{ .allocator = allocator, .items = &.{} };
+    }
     try ctx.spend(pattern.len);
     // Mask only the syntax. Original bytes remain available for literal output.
     const mask = try allocator.dupe(u8, pattern);
@@ -126,9 +144,10 @@ const List = struct {
     }
 
     // Take ownership on success, rejection and error alike.
-    fn push(self: *List, value: Text) Error!bool {
+    fn push(self: *List, value: Text) StrictError!bool {
         errdefer self.ctx.a.free(value);
         if (self.full() or value.len > self.ctx.limits.max_bytes - self.bytes) {
+            if (self.ctx.strict) return error.ExpansionLimit;
             self.ctx.a.free(value);
             return false;
         }
@@ -138,16 +157,20 @@ const List = struct {
         return true;
     }
 
-    fn sequence(self: *List, range: Sequence) Error!bool {
+    fn sequence(self: *List, range: Sequence) StrictError!bool {
         var it = range;
         while (!self.full()) {
             const word = try it.next(self.ctx.a) orelse return true;
             if (!try self.push(word)) return false;
         }
-        return false;
+        if (!self.ctx.strict) return false;
+        if (it.hasNext()) return error.ExpansionLimit;
+        // A complete range can fill the list exactly. Keep checking later
+        // alternatives so an omitted sibling cannot pass as an exact fit.
+        return true;
     }
 
-    fn combine(self: *List, middle: Text, choices: []const Text, drop_empty: bool) Error!void {
+    fn combine(self: *List, middle: Text, choices: []const Text, drop_empty: bool) StrictError!void {
         const ctx = self.ctx;
         var out: List = .{ .ctx = ctx };
         errdefer out.deinit();
@@ -155,11 +178,17 @@ const List = struct {
             for (choices) |suffix| {
                 try ctx.spend(1);
                 if (drop_empty and prefix.len == 0 and middle.len == 0 and suffix.len == 0) continue;
-                if (out.full()) break :outer;
+                if (out.full()) {
+                    if (ctx.strict) return error.ExpansionLimit;
+                    break :outer;
+                }
                 const parts = [_]Text{ prefix, middle, suffix };
                 var remaining = ctx.limits.max_bytes - out.bytes;
                 for (parts) |part| {
-                    if (part.len > remaining) break :outer;
+                    if (part.len > remaining) {
+                        if (ctx.strict) return error.ExpansionLimit;
+                        break :outer;
+                    }
                     remaining -= part.len;
                 }
                 if (!try out.push(try std.mem.concat(ctx.a, u8, &parts))) break :outer;
@@ -174,13 +203,14 @@ const Context = struct {
     a: Allocator,
     limits: Limits,
     work: usize,
+    strict: bool,
 
     fn spend(self: *Context, cost: usize) Error!void {
         if (cost > self.work) return error.WorkLimit;
         self.work -= cost;
     }
 
-    fn group(self: *Context, text: Text, mask: []u8, depth: u8) Error!List {
+    fn group(self: *Context, text: Text, mask: []u8, depth: u8) StrictError!List {
         try self.spend(1);
         var acc: List = .{ .ctx = self };
         errdefer acc.deinit();
@@ -237,7 +267,7 @@ const Context = struct {
         return acc;
     }
 
-    fn members(self: *Context, out: *List, text: Text, mask: []u8, depth: u8, skip_empty: bool) Error!void {
+    fn members(self: *Context, out: *List, text: Text, mask: []u8, depth: u8, skip_empty: bool) StrictError!void {
         var nesting: usize = 0;
         var start: usize = 0;
         for (0..mask.len + 1) |i| {
@@ -267,7 +297,9 @@ const Context = struct {
                 }
                 if (!wrap and skip_empty and s.len == 0) continue;
                 const value = if (wrap) try std.mem.concat(self.a, u8, &.{ "{", s, "}" }) else try self.a.dupe(u8, s);
-                if (!try out.push(value) or out.full()) return;
+                if (!try out.push(value)) return;
+                // In strict mode the next member might be empty and skipped.
+                if (!self.strict and out.full()) return;
             }
             start = i + 1;
         }
@@ -441,4 +473,59 @@ test "only exact JavaScript integers become numeric sequences" {
 
 test {
     _ = @import("tests.zig");
+}
+
+test "strict lists reject missing members but allow exact counts and skipped empties" {
+    const two: Limits = .{ .max_results = 2 };
+    for ([_]Text{ "{a,b,c}", "{3..1}", "{a..c}", "x{a,b}{1,2}", "{{a,b,c},z}", "{{1,2}..3}" }) |pattern| {
+        try t.expectError(error.ExpansionLimit, expandStrict(t.allocator, pattern, two));
+    }
+    for ([_]Text{ "{a,b,}", "{,a,b}", "{3..1..2}", "{1..4..2}", "{a..b}", "{a,b}{1..1}" }) |pattern| {
+        var result = try expandStrict(t.allocator, pattern, two);
+        defer result.deinit();
+        try t.expectEqual(2, result.items.len);
+    }
+    try t.expectError(error.ExpansionLimit, expandStrict(t.allocator, "x", .{ .max_results = 0 }));
+    var empty = try expandStrict(t.allocator, "", .{ .max_results = 0 });
+    defer empty.deinit();
+    try t.expectEqual(0, empty.items.len);
+}
+
+test "strict byte limits include intermediate and escaped data" {
+    for ([_]Text{ "abc", "{a,bcd,d}", "{a,bc}", "{1..3}", "{x,y}z", "🍀", "x\\," }) |pattern| {
+        try t.expectError(error.ExpansionLimit, expandStrict(t.allocator, pattern, .{ .max_bytes = 2 }));
+    }
+    var ok = try expandStrict(t.allocator, "{a,b}", .{ .max_bytes = 2 });
+    defer ok.deinit();
+    try t.expectEqualStrings("b", ok.items[1]);
+    try t.expectError(error.WorkLimit, expandStrict(t.allocator, "{a,b}", .{ .max_work = 1 }));
+    try t.expectError(error.DepthLimit, expandStrict(t.allocator, "{a,b}", .{ .max_depth = 0 }));
+}
+
+fn strictAllocations(a: Allocator) !void {
+    var ok = try expandStrict(a, "{src,lib}/A{2..1}.sol", .{ .max_results = 4 });
+    defer ok.deinit();
+    try t.expectEqualStrings("lib/A1.sol", ok.items[3]);
+    var unexpected = expandStrict(a, "{src,lib}/A{2..1}.sol", .{ .max_results = 3 }) catch |err| {
+        if (err == error.ExpansionLimit) return;
+        return err;
+    };
+    defer unexpected.deinit();
+    return error.ExpectedExpansionLimit;
+}
+
+test "strict expansion releases all storage on failure and on rejection" {
+    try t.checkAllAllocationFailures(t.allocator, strictAllocations, .{});
+}
+
+test "strict exact-fit range checks every remaining alternative" {
+    const nested = "{{1,2}..3}";
+    for (0..5) |n| {
+        try t.expectError(error.ExpansionLimit, expandStrict(t.allocator, nested, .{ .max_results = n }));
+    }
+    try t.expectError(error.ExpansionLimit, expandStrict(t.allocator, "{{1,a}..2}", .{ .max_results = 2 }));
+    var all = try expandStrict(t.allocator, nested, .{ .max_results = 5 });
+    defer all.deinit();
+    try t.expectEqualDeep(@as([]const Text, &.{ "1", "2", "3", "2", "3" }), all.items);
+    try check(nested, &.{ "1", "2", "3" }, .{ .max_results = 3 });
 }
