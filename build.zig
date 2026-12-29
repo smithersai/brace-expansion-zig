@@ -20,7 +20,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     differential.root_module.addImport("brace_expansion", lib);
-    b.step("differential", "Compare the generated npm corpus").dependOn(&b.addRunArtifact(differential).step);
+    b.step("differential", "Compare fresh npm vectors (run node test/oracle.mjs first)").dependOn(&b.addRunArtifact(differential).step);
 
     const lean = b.addSystemCommand(&.{ "lean", "-DwarningAsError=true", "--run" });
     lean.addFileArg(b.path("test/Sequence.lean"));

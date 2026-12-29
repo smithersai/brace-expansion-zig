@@ -334,6 +334,25 @@ test "adjacent shell variables fit the default work budget" {
     try check(&pattern, &.{&pattern}, .{});
 }
 
+test "a list expands after 1000 rewrites and stays literal when one more is needed" {
+    const group = "{a}";
+    const list = "{b,c}";
+    const prefix_len = 1000 * group.len;
+    var over: [group.len + prefix_len + list.len]u8 = undefined;
+    for (0..1001) |i| @memcpy(over[i * group.len ..][0..group.len], group);
+    @memcpy(over[group.len + prefix_len ..], list);
+
+    // Dropping the first group leaves exactly 1000 before the list.
+    const within = over[group.len..];
+    var first: [prefix_len + 1]u8 = undefined;
+    @memcpy(first[0..prefix_len], within[0..prefix_len]);
+    first[prefix_len] = 'b';
+    var second = first;
+    second[prefix_len] = 'c';
+    try check(within, &.{ &first, &second }, .{});
+    try check(&over, &.{&over}, .{});
+}
+
 test "output limits apply at each stage and work exhaustion is explicit" {
     try check("{a,,b,c}", &.{ "a", "b" }, .{ .max_results = 2 });
     try check("{a,bc,d}", &.{"a"}, .{ .max_bytes = 2 });
