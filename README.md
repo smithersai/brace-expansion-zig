@@ -4,6 +4,12 @@ Expand path patterns in order, without running a shell. The library combines com
 
 ## First run
 
+```sh
+git clone https://github.com/smithersai/brace-expansion-zig.git
+cd brace-expansion-zig
+zig build test --summary all
+```
+
 Use Zig 0.17.1. Run `zig build test` from the checkout with network access for the pinned dependency. The tests check ordering, escape handling, resource limits and allocation failures. For example, `src/{x,y}.{ts,zig}` produces `src/x.ts`, `src/x.zig`, `src/y.ts`, `src/y.zig`, in that order.
 
 If the first build cannot download the dependency, check access to GitHub and run `zig build --fetch` before repeating the test. A hash mismatch requires verifying the archive and pinned revision before proceeding.
@@ -74,6 +80,8 @@ The unit tests derive expected results by index for 6,370 nested products across
 
 With Lean 4.35.0 on the path, `zig build test-model` checks [the signed range model](test/Sequence.lean) and compares 891 expansions, capped at five results each, against Zig. The proofs cover the loop guard, strict progress and the final increment's fit in a signed 64-bit integer. They assume parsed decimal values in the supported domain. The comparison checks parsing and formatting for unpadded inputs as well.
 
-Run `./test/check.sh` on Linux with Zig 0.17.1, Node 24 and npm. It checks formatting and unit tests, runs the example above as a separate package, installs the locked TypeScript reference, and compares 1,374 patterns. To run just the consumer test from the checkout, use `(cd test && zig build test --summary all)`. The `zig build differential` step requires fresh vectors in `test/vectors.jsonl`. Before running it on its own, install the reference with `npm ci --prefix test --ignore-scripts --no-audit --no-fund`, then run the generator with `node test/oracle.mjs`. Repeat both commands after cleanup and after any change to the oracle or its locked packages. Generated test vectors and npm dependencies stay outside the shipped module. Clean up by removing `test/node_modules`, `test/vectors.jsonl`, `.zig-cache` and `test/.zig-cache`.
+Run `./test/check.sh` on Linux with Zig 0.17.1, Node 24 and npm. It checks formatting and unit tests, runs the example above as a separate package, installs the locked TypeScript reference, and compares 1,518 cases, including six ASCII patterns at 24 byte limits. To run just the consumer test from the checkout, use `(cd test && zig build test --summary all)`. The `zig build differential` step requires fresh vectors in `test/vectors.jsonl`. Before running it on its own, install the reference with `npm ci --prefix test --ignore-scripts --no-audit --no-fund`, then run the generator with `node test/oracle.mjs`. Repeat both commands after cleanup and after any change to the oracle or its locked packages. Generated test vectors and npm dependencies stay outside the shipped module. Clean up by removing `test/node_modules`, `test/vectors.jsonl`, `.zig-cache` and `test/.zig-cache`.
 
-For this initial version, pin the checkout in your project. An upgrade should repeat the consumer test and compare expansion results for your own patterns. Earlier checkouts allowed a range one level beyond `max_depth`. Check for `error.DepthLimit` when upgrading patterns at that boundary. Revert the pin to roll back. The library persists no data.
+When upgrading from [9977561](https://github.com/smithersai/brace-expansion-zig/commit/9977561f57daec19a696b4852f358216c6a697db), check limits on wrapped alternatives. With `.max_bytes = 4`, `{{abc,d}}` now yields `["{d}"]` because `{abc}` exceeds its own budget. At five bytes the first member fits and fills the shared list, so the result is `["{abc}"]`. For `{{10,1}..16}` with eleven bytes the first range contributes `10` through `14`. The second contributes `1`. Use `expandStrict` to reject truncation in either list.
+
+For reproducible builds, pin the checkout in your project. An upgrade should repeat the consumer test and compare expansion results for your own patterns. Earlier checkouts allowed a range one level beyond `max_depth`. Check for `error.DepthLimit` when upgrading patterns at that boundary. Revert the pin to roll back. The library persists no data.

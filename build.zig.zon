@@ -6,8 +6,8 @@
     .fingerprint = 0xc53f953dd5494176,
     .dependencies = .{
         .balanced_match = .{
-            .url = "https://github.com/smithersai/balanced-match-zig/archive/97f1c9e9eb38f2e8de9b475d475a487e28f73ff6.tar.gz",
-            .hash = "balanced_match-0.1.0-zZaKUIglAACd9f4PizPod69dUeb3K4kKmi7BHdQSf5Zf",
+            .url = "https://github.com/smithersai/balanced-match-zig/archive/fd6b70155f778d26ca4b87d7d32059d0b5f49331.tar.gz",
+            .hash = "balanced_match-0.1.0-zZaKUGY-AAD8hFuL7_egHKmGtUiPIpfSYcVnPZ-D-2wM",
         },
     },
 }

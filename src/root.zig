@@ -158,9 +158,17 @@ const List = struct {
     }
 
     fn sequence(self: *List, range: Sequence) StrictError!bool {
+        // A range inside a wrapped member has its own byte budget before
+        // its words join the outer list. Track both without copying a list.
+        const start = self.bytes;
         var it = range;
         while (!self.full()) {
             const word = try it.next(self.ctx.a) orelse return true;
+            if (word.len > self.ctx.limits.max_bytes - (self.bytes - start)) {
+                self.ctx.a.free(word);
+                if (self.ctx.strict) return error.ExpansionLimit;
+                return true; // This range ended. A later sibling can still fit.
+            }
             if (!try self.push(word)) return false;
         }
         if (!self.ctx.strict) return false;
@@ -296,6 +304,12 @@ const Context = struct {
                     }
                 }
                 if (!wrap and skip_empty and s.len == 0) continue;
+                // An oversized wrapped member contributes nothing. A member
+                // that fits alone but overfills the shared list ends it.
+                if (wrap and self.limits.max_bytes - s.len < 2) {
+                    if (self.strict) return error.ExpansionLimit;
+                    continue;
+                }
                 const value = if (wrap) try std.mem.concat(self.a, u8, &.{ "{", s, "}" }) else try self.a.dupe(u8, s);
                 if (!try out.push(value)) return;
                 // In strict mode the next member might be empty and skipped.
@@ -324,6 +338,18 @@ test "nested alternatives combine left to right without sorting" {
     try check("{,a,,b,}", &.{ "a", "b" }, .{});
     try check("", &.{}, .{});
     try check("x{,}y", &.{ "xy", "xy" }, .{});
+}
+
+test "wrapped members spend their own byte budget before the shared budget" {
+    try check("{{abc,d}}", &.{"{d}"}, .{ .max_bytes = 4 });
+    try check("{{abc,d}}", &.{"{abc}"}, .{ .max_bytes = 5 });
+    try check("{{abc,d}}", &.{ "{abc}", "{d}" }, .{ .max_bytes = 8 });
+    try check("{{a,bcd,e}}", &.{"{a}"}, .{ .max_bytes = 5 });
+    const words = &[_]Text{ "10", "11", "12", "13", "14", "1" };
+    try check("{{10,1}..16}", words, .{ .max_bytes = 11 });
+    try check("{{10..16},1}", words, .{ .max_bytes = 11 });
+    try t.expectError(error.ExpansionLimit, expandStrict(t.allocator, "{{abc,d}}", .{ .max_bytes = 4 }));
+    try t.expectError(error.ExpansionLimit, expandStrict(t.allocator, "{{10,1}..16}", .{ .max_bytes = 11 }));
 }
 
 test "signed padding, descending steps and letters" {
